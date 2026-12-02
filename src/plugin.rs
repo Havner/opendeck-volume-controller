@@ -9,7 +9,13 @@ use crate::{
     mixer,
     utils::{self, ButtonPressControl, ControllerKind},
 };
-use std::{collections::HashMap, sync::LazyLock};
+use std::{
+    collections::HashMap,
+    sync::{
+        LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use tokio::sync::Mutex;
 
 /// Default volume adjustment applied per key press / dial tick, in
@@ -26,6 +32,10 @@ pub static BUTTON_PRESS_CONTROL: LazyLock<Mutex<ButtonPressControl>> =
 
 pub static SHARED_SETTINGS: LazyLock<Mutex<VolumeControllerSettings>> =
     LazyLock::new(|| Mutex::const_new(VolumeControllerSettings::default()));
+
+/// Set once SHARED_SETTINGS has been seeded from the settings OpenDeck stored
+/// for an instance, so a plugin restart doesn't reset them to the defaults.
+static SETTINGS_LOADED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
@@ -172,11 +182,31 @@ impl Action for VolumeControllerAction {
         Ok(())
     }
 
-    async fn will_appear(&self, instance: &Instance, _: &Self::Settings) -> OpenActionResult<()> {
+    async fn will_appear(&self, instance: &Instance, settings: &Self::Settings) -> OpenActionResult<()> {
+        // The first instance to appear after a plugin start carries the
+        // settings OpenDeck saved; adopt them instead of pushing the defaults
+        // over them. ignored_apps_list stays as is: it comes from the global
+        // settings.
+        let mut shared = SHARED_SETTINGS.lock().await;
+        let first = !SETTINGS_LOADED.swap(true, Ordering::Relaxed);
+        if first {
+            shared.show_sys_mixer = settings.show_sys_mixer;
+            shared.allow_overamp = settings.allow_overamp;
+            shared.volume_step = settings.volume_step_or_default();
+            utils::set_show_system_mixer(shared.show_sys_mixer);
+            utils::set_allow_overamp(shared.allow_overamp);
+            println!(
+                "Loaded saved settings from instance {}: show_sys_mixer={} allow_overamp={} volume_step={}",
+                instance.instance_id, shared.show_sys_mixer, shared.allow_overamp, shared.volume_step
+            );
+        }
         // Sync with shared settings when appearing
-        let shared = SHARED_SETTINGS.lock().await;
         let _ = instance.set_settings(&*shared).await;
         drop(shared);
+
+        if first {
+            let _ = refresh_audio_applications().await;
+        }
 
         let Some(coords) = instance.coordinates else {
             println!("Warning: Instance {} has no coordinates", instance.instance_id);
